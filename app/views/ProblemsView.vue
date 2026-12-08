@@ -11,6 +11,11 @@ const app = useApp();
 const stage = ref('all');
 const level = ref('all');
 const status = ref('all');
+
+/** 顶部统计卡兼作筛选：再点一次回到全部 */
+function toggleStatus(v) {
+  status.value = status.value === v ? 'all' : v;
+}
 const q = ref('');
 
 function matchStatus(st) {
@@ -81,18 +86,39 @@ const pad3 = (n) => String(n).padStart(3, '0');
           </p>
         </div>
         <div class="hero-stats">
-          <div class="stat">
+          <button
+            type="button"
+            class="stat"
+            :class="{ accent: status === 'solved' }"
+            :aria-pressed="status === 'solved'"
+            title="只看已通过的题目"
+            @click="toggleStatus('solved')"
+          >
             <div class="k">已通过</div>
             <div class="v">{{ solvedN }}<small>/ {{ total }}</small></div>
-          </div>
-          <div class="stat">
+          </button>
+          <button
+            type="button"
+            class="stat"
+            :class="{ accent: status === 'tried' }"
+            :aria-pressed="status === 'tried'"
+            title="只看尝试过、还没通过的题目"
+            @click="toggleStatus('tried')"
+          >
             <div class="k">尝试过</div>
             <div class="v">{{ triedN }}<small>道</small></div>
-          </div>
-          <div class="stat accent">
+          </button>
+          <button
+            type="button"
+            class="stat"
+            :class="{ accent: status === 'new' }"
+            :aria-pressed="status === 'new'"
+            title="只看还没开始做的题目"
+            @click="toggleStatus('new')"
+          >
             <div class="k">未开始</div>
             <div class="v">{{ newN }}<small>道</small></div>
-          </div>
+          </button>
         </div>
       </header>
 
@@ -193,7 +219,7 @@ const pad3 = (n) => String(n).padStart(3, '0');
         <!-- 右：概览 -->
         <aside class="rail" aria-label="题库概览">
           <div class="card">
-            <h2>难度分布</h2>
+            <h2>已通过 · 难度分布</h2>
             <div class="panel">
               <div v-for="x in levelRows" :key="x.l" class="bar" :style="{ '--c': `var(--lv${x.l.slice(1)})` }">
                 <span class="lvl mono">{{ x.l }}</span>
@@ -238,7 +264,13 @@ const pad3 = (n) => String(n).padStart(3, '0');
 .hero p { margin: 6px 0 0; color: var(--text-muted); font-size: 13.5px; }
 .hero p b { color: var(--text); font-weight: 600; }
 .hero-stats { display: flex; gap: 10px; flex: none; }
-.stat { min-width: 104px; padding: 8px 14px; border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--border); }
+.stat {
+  min-width: 104px; padding: 8px 14px; border-radius: var(--radius-sm);
+  background: var(--surface); border: 1px solid var(--border);
+  font: inherit; text-align: left; color: inherit; cursor: pointer;
+}
+.stat:hover { border-color: var(--border-strong); background: var(--surface-2); }
+.stat:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .stat .k { font-size: 11.5px; color: var(--text-muted); letter-spacing: 0.3px; }
 .stat .v { font-family: var(--font-mono); font-size: 19px; font-weight: 800; color: var(--text-strong); line-height: 1.3; }
 .stat .v small { font-size: 11px; font-weight: 600; color: var(--text-muted); margin-left: 3px; }
@@ -364,5 +396,18 @@ const pad3 = (n) => String(n).padStart(3, '0');
   .row { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; padding-left: 14px; }
   .idx { display: none; }
   .pass { display: none; }
+}
+
+/* 宽屏（三栏）：标题和左右两栏固定，只有中间题目列表滚动 */
+@media (min-width: 1280px) {
+  .plist { overflow: hidden; }
+  .inner { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+  .hero { flex: none; }
+  .layout { flex: 1; min-height: 0; align-items: stretch; }
+  .filters { overflow-y: auto; }
+  .list { display: flex; flex-direction: column; min-height: 0; }
+  .list-head { flex: none; }
+  .rows { flex: 1; min-height: 0; overflow-y: auto; padding-right: 4px; }
+  .rail { overflow-y: auto; }
 }
 </style>

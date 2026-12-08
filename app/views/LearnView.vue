@@ -44,7 +44,7 @@ async function load(id) {
   lesson.value = null;
   try {
     lesson.value = await call('lesson', { id });
-    app.refreshProgress();
+    await app.refreshProgress();
     scroller.value?.scrollTo({ top: 0 });
   } catch (e) {
     error.value = e.message;
@@ -58,8 +58,8 @@ const pitfalls = computed(() => (lesson.value?.sections || []).find((s) => s.tit
 const blocksOf = (title) => (lesson.value?.runBlocks || []).filter((b) => b.section === title);
 const prereqs = computed(() => (lesson.value?.kp.prerequisites || []).map((id) => app.kpById.get(id)).filter(Boolean));
 
-function onAnswered(r) {
-  app.refreshProgress();
+async function onAnswered(r) {
+  await app.refreshProgress();
   if (r.newlyMastered) app.toast('已掌握这个知识点，获得 10 XP', 'ok');
 }
 </script>
