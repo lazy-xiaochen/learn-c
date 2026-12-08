@@ -15,7 +15,7 @@
  *     --wall-ms N     墙钟时间上限（毫秒，默认 time-ms*2+500）
  *     --mem-mb N      内存上限（MB，默认 256）
  *     --out-limit N   stdout/stderr 各自的字节上限（默认 65536）
- *     --stdin PATH    标准输入文件（默认 NUL）
+ *     --stdin PATH    标准输入文件（默认 NUL；传 "-" 表示直接使用 runner 自己的 stdin 管道）
  *     --stdout PATH   标准输出写入的文件（必填）
  *     --stderr PATH   标准错误写入的文件（必填）
  *     --cwd PATH      工作目录（默认当前目录）
@@ -240,9 +240,19 @@ int wmain(int argc, wchar_t **argv) {
     /* ---------- 2. 准备标准输入输出 ---------- */
     SECURITY_ATTRIBUTES sa_inherit = { sizeof sa_inherit, NULL, TRUE };
 
-    HANDLE h_in = CreateFileW(in_path ? in_path : L"NUL", GENERIC_READ, FILE_SHARE_READ, &sa_inherit,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h_in == INVALID_HANDLE_VALUE) fail("cannot open stdin file");
+    HANDLE h_in;
+    if (in_path && wcscmp(in_path, L"-") == 0) {
+        /* 由判题服务通过管道提供 stdin：把 runner 自己的 stdin 句柄交给子进程，
+         * 不在磁盘上生成输入文件，学习者程序也就无法用路径去读它。 */
+        h_in = GetStdHandle(STD_INPUT_HANDLE);
+        if (h_in == NULL || h_in == INVALID_HANDLE_VALUE) fail("cannot get stdin");
+        if (!SetHandleInformation(h_in, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+            fail("cannot make stdin inheritable");
+    } else {
+        h_in = CreateFileW(in_path ? in_path : L"NUL", GENERIC_READ, FILE_SHARE_READ, &sa_inherit,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h_in == INVALID_HANDLE_VALUE) fail("cannot open stdin file");
+    }
 
     HANDLE out_rd, out_wr, err_rd, err_wr;
     if (!CreatePipe(&out_rd, &out_wr, &sa_inherit, 0)) fail("CreatePipe(stdout) failed");

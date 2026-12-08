@@ -46,10 +46,27 @@ const DATA_FILE_RE = /^[A-Za-z0-9_][\w.-]{0,60}$/;
 const ALLOWED_OPT = new Set(['-O0', '-O1', '-O2']);
 const ALLOWED_EXTRA = new Set(['-fsigned-char', '-funsigned-char', '-Wpedantic', '-Wshadow', '-Wconversion', '-m32']);
 
-function workRoot() {
-  const dir = path.join(os.tmpdir(), 'c-learn-judge');
+// 三个临时根目录，用途不同：
+//   work：编译目录，只放源码/隐藏测试驱动，编译完成后只留 prog.exe；
+//   run ：学习者程序的当前工作目录（低完整性，可写）；
+//   files：stdout/stderr 的落盘位置，不把路径告诉学习者程序。
+// 把 run/files 放在 work 之外，程序就无法用 "../xxx" 回到编译目录。
+function tempRoot(name) {
+  const dir = path.join(os.tmpdir(), name);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+function workRoot() {
+  return tempRoot('c-learn-judge');
+}
+
+function runRoot() {
+  return tempRoot('c-learn-judge-run');
+}
+
+function filesRoot() {
+  return tempRoot('c-learn-judge-files');
 }
 
 function makeWorkDir() {
@@ -69,27 +86,28 @@ function rmrf(dir) {
 
 /** 启动时清理上次异常退出留下的临时目录（超过 1 小时的） */
 export function cleanupStaleWorkDirs() {
-  const root = workRoot();
   const cutoff = Date.now() - 3600_000;
-  for (const name of fs.readdirSync(root)) {
-    const p = path.join(root, name);
-    try {
-      if (fs.statSync(p).mtimeMs < cutoff) rmrf(p);
-    } catch {
-      /* ignore */
+  for (const root of [workRoot(), runRoot(), filesRoot()]) {
+    for (const name of fs.readdirSync(root)) {
+      const p = path.join(root, name);
+      try {
+        if (fs.statSync(p).mtimeMs < cutoff) rmrf(p);
+      } catch {
+        /* ignore */
+      }
     }
   }
 }
 
 /** 学习者程序的运行环境：最小化，不继承用户的环境变量（避免泄露令牌等信息） */
-function sandboxEnv(workDir, extra = {}) {
+function sandboxEnv(runDir, extra = {}) {
   const tc = getToolchain();
   const sysRoot = process.env.SystemRoot || 'C:\\Windows';
   return {
     PATH: `${tc.runtimeDir};${path.join(sysRoot, 'System32')}`,
     SystemRoot: sysRoot,
-    TEMP: workDir,
-    TMP: workDir,
+    TEMP: runDir,
+    TMP: runDir,
     ...extra,
   };
 }
@@ -180,7 +198,12 @@ function spawnCollect(cmd, args, opts, input) {
     child.stderr.setEncoding('utf8').on('data', (d) => (err += d));
     child.on('error', reject);
     child.on('close', (code) => resolve({ code, out, err }));
-    if (input !== undefined) child.stdin.end(input);
+    if (input !== undefined) {
+      // runner 不再把 stdin 写成临时文件，而是直接把它自己的 stdin 管道交给学习者程序。
+      // 程序提前退出时管道可能被关闭，忽略即可，避免未处理的 error 事件。
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(input);
+    }
   });
 }
 
@@ -317,87 +340,98 @@ export async function runSandboxed({
   dataFiles = {}, collectFiles = [],
 }) {
   const nat = getNativeArtifacts();
-  // 每次运行使用独立的子目录作为程序的工作目录：
-  //   - 文件读写题的每组用例互不干扰（并行运行时尤其重要）；
-  //   - 该目录被标记为"低完整性"，程序只能写入这里，不能修改电脑上的其他文件。
-  // 标准输入输出等判题文件放在子目录之外，程序无法篡改。
-  const runDir = path.join(workDir, `${tag}.dir`);
+  // 每次运行使用独立目录：
+  //   - runDir 是程序的工作目录（低完整性，程序只能写这里）；
+  //   - filesDir 只放 stdout/stderr，路径不告诉程序；
+  //   - 两者都在编译目录 workDir 之外，程序用 "../" 回不到源码/隐藏测试驱动。
+  const runDir = path.join(runRoot(), `${tag}-${crypto.randomUUID()}`);
+  const filesDir = path.join(filesRoot(), crypto.randomUUID());
   fs.mkdirSync(runDir, { recursive: true });
-  for (const [name, content] of Object.entries(dataFiles)) {
-    if (!DATA_FILE_RE.test(name)) throw new Error(`题目数据文件名不合法：${name}`);
-    fs.writeFileSync(path.join(runDir, name), content, typeof content === 'string' ? 'utf8' : undefined);
-  }
-  const inPath = path.join(workDir, `${tag}.in`);
-  const outPath = path.join(workDir, `${tag}.out`);
-  const errPath = path.join(workDir, `${tag}.err`);
-  // sanitizer 报告直接写到 stderr，不用 log_path：实测栈溢出时 ASan 已没有栈空间去打开日志文件，
-  // 报告会整个丢失，而写 stderr 仍然成功。
-  // 堆跟踪报告由程序自己写出，所以必须位于可写的 runDir 内（文件名以点开头，不与题目文件冲突）。
-  const trackPath = path.join(runDir, '.clearn_track.json');
-  fs.writeFileSync(inPath, stdinText.slice(0, LIMITS.maxStdinBytes), 'utf8');
-
-  const cpu = Math.max(100, Math.min(timeMs, 2000));
-  const wall = Math.min(cpu * 2 + 500, LIMITS.maxRunWallMs);
-  const env = sandboxEnv(runDir, {
-    ASAN_OPTIONS: [
-      'symbolize=0', 'detect_leaks=0', 'allocator_may_return_null=1',
-      'detect_stack_use_after_return=1', 'halt_on_error=1', 'handle_abort=1', 'print_summary=1',
-    ].join(':'),
-    UBSAN_OPTIONS: ['print_stacktrace=1', 'halt_on_error=1', 'symbolize=0'].join(':'),
-    CLEARN_TRACK_OUT: trackPath,
-    CLEARN_HEAP_LIMIT: String(LIMITS.heapLimitMb * 1024 * 1024),
-  });
-  const args = [
-    '--time-ms', String(cpu), '--wall-ms', String(wall),
-    '--mem-mb', String(LIMITS.processHardLimitMb), '--out-limit', String(LIMITS.outputLimitBytes),
-    '--stdin', inPath, '--stdout', outPath, '--stderr', errPath, '--cwd', runDir, '--low-il', '1',
-    '--', exe,
-  ];
-  const r = await spawnCollect(nat.runner, args, { cwd: workDir, env });
-  let info;
+  fs.mkdirSync(filesDir, { recursive: true });
   try {
-    info = JSON.parse(r.out.trim().split(/\r?\n/).pop());
-  } catch {
-    throw new Error(`判题沙箱启动失败：${r.out || r.err || '无输出'}`);
-  }
-  if (info.status === 'error') throw new Error(`判题沙箱错误：${info.error}（Win32 错误码 ${info.win32}）`);
-
-  let stderr = readIf(errPath, LIMITS.outputLimitBytes);
-  let sanText = '';
-  if (/runtime error:|ERROR: AddressSanitizer/.test(stderr)) {
-    stderr = await symbolizeReport(stderr, exe);
-    sanText = stderr;
-  }
-  // 去掉临时目录前缀（其中含用户名），只保留文件名
-  stderr = stripWorkDir(stderr, workDir);
-  sanText = stripWorkDir(sanText, workDir);
-
-  let track = null;
-  const tj = readIf(trackPath);
-  if (tj) {
-    try {
-      track = await resolveTrack(JSON.parse(tj), exe, userFiles);
-    } catch {
-      track = null;
+    for (const [name, content] of Object.entries(dataFiles)) {
+      if (!DATA_FILE_RE.test(name)) throw new Error(`题目数据文件名不合法：${name}`);
+      fs.writeFileSync(path.join(runDir, name), content, typeof content === 'string' ? 'utf8' : undefined);
     }
-  }
-  // 文件读写题：收集程序写出的文件（Buffer；不存在记为 null）
-  const files = {};
-  for (const name of collectFiles) {
+    const outPath = path.join(filesDir, 'stdout');
+    const errPath = path.join(filesDir, 'stderr');
+    // sanitizer 报告直接写到 stderr，不用 log_path：实测栈溢出时 ASan 已没有栈空间去打开日志文件，
+    // 报告会整个丢失，而写 stderr 仍然成功。
+    // 堆跟踪报告由程序自己写出，所以必须位于可写的 runDir 内（文件名以点开头，不与题目文件冲突）。
+    const trackPath = path.join(runDir, '.clearn_track.json');
+
+    const cpu = Math.max(100, Math.min(timeMs, 2000));
+    const wall = Math.min(cpu * 2 + 500, LIMITS.maxRunWallMs);
+    const env = sandboxEnv(runDir, {
+      ASAN_OPTIONS: [
+        'symbolize=0', 'detect_leaks=0', 'allocator_may_return_null=1',
+        'detect_stack_use_after_return=1', 'halt_on_error=1', 'handle_abort=1', 'print_summary=1',
+      ].join(':'),
+      UBSAN_OPTIONS: ['print_stacktrace=1', 'halt_on_error=1', 'symbolize=0'].join(':'),
+      CLEARN_TRACK_OUT: trackPath,
+      CLEARN_HEAP_LIMIT: String(LIMITS.heapLimitMb * 1024 * 1024),
+    });
+    const args = [
+      '--time-ms', String(cpu), '--wall-ms', String(wall),
+      '--mem-mb', String(LIMITS.processHardLimitMb), '--out-limit', String(LIMITS.outputLimitBytes),
+      // "-"：runner 把自己的 stdin 管道直接交给学习者程序，不落临时输入文件。
+      '--stdin', '-', '--stdout', outPath, '--stderr', errPath, '--cwd', runDir, '--low-il', '1',
+      '--', exe,
+    ];
+    const r = await spawnCollect(nat.runner, args, { cwd: workDir, env }, stdinText.slice(0, LIMITS.maxStdinBytes));
+    let info;
     try {
-      files[name] = fs.readFileSync(path.join(runDir, name)).subarray(0, LIMITS.outputLimitBytes);
+      info = JSON.parse(r.out.trim().split(/\r?\n/).pop());
     } catch {
-      files[name] = null;
+      throw new Error(`判题沙箱启动失败：${r.out || r.err || '无输出'}`);
     }
+    if (info.status === 'error') throw new Error(`判题沙箱错误：${info.error}（Win32 错误码 ${info.win32}）`);
+
+    let stderr = readIf(errPath, LIMITS.outputLimitBytes);
+    let sanText = '';
+    if (/runtime error:|ERROR: AddressSanitizer/.test(stderr)) {
+      stderr = await symbolizeReport(stderr, exe);
+      sanText = stderr;
+    }
+    // 去掉临时目录前缀（其中含用户名），只保留文件名
+    stderr = stripWorkDir(stderr, workDir);
+    stderr = stripWorkDir(stderr, runDir);
+    stderr = stripWorkDir(stderr, filesDir);
+    sanText = stripWorkDir(sanText, workDir);
+    sanText = stripWorkDir(sanText, runDir);
+    sanText = stripWorkDir(sanText, filesDir);
+
+    let track = null;
+    const tj = readIf(trackPath);
+    if (tj) {
+      try {
+        track = await resolveTrack(JSON.parse(tj), exe, userFiles);
+      } catch {
+        track = null;
+      }
+    }
+    // 文件读写题：收集程序写出的文件（Buffer；不存在记为 null）
+    const files = {};
+    for (const name of collectFiles) {
+      if (!DATA_FILE_RE.test(name)) throw new Error(`题目输出文件名不合法：${name}`);
+      try {
+        files[name] = fs.readFileSync(path.join(runDir, name)).subarray(0, LIMITS.outputLimitBytes);
+      } catch {
+        files[name] = null;
+      }
+    }
+    return {
+      ...info,
+      stdout: readIf(outPath, LIMITS.outputLimitBytes),
+      stderr,
+      sanitizer: parseSanitizer(sanText, userFiles),
+      track,
+      files,
+    };
+  } finally {
+    rmrf(runDir);
+    rmrf(filesDir);
   }
-  return {
-    ...info,
-    stdout: readIf(outPath, LIMITS.outputLimitBytes),
-    stderr,
-    sanitizer: parseSanitizer(sanText, userFiles),
-    track,
-    files,
-  };
 }
 
 /**
@@ -502,13 +536,26 @@ function checkExpectedFiles(actualFiles, expectFiles, compare, eps) {
   return null;
 }
 
+/**
+ * 编译完成后删掉工作目录里除 prog.exe 之外的所有东西（学习者源码、可见/隐藏头文件、
+ * 隐藏测试驱动）。之后程序仍在运行，但已经无法用相对路径把源码或测试驱动读回来。
+ */
+function removeWorkDirInputs(workDir) {
+  for (const name of fs.readdirSync(workDir)) {
+    if (name === 'prog.exe') continue;
+    fs.rmSync(path.join(workDir, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+  const left = fs.readdirSync(workDir).filter((n) => n !== 'prog.exe');
+  if (left.length) throw new Error(`判题工作目录清理失败，已中止本次运行：${left.join('、')}`);
+}
+
 /** 安全检查 + 编译；失败时返回 CE 结果，成功时返回 null 和编译信息 */
-async function prepare(files, workDir, options, harnessFiles = {}) {
+async function prepare(files, workDir, options, harnessFiles = {}, visibleHarnessFiles = {}) {
   const bad = validateFiles(files);
   if (bad) return { ce: { verdict: 'CE', compile: { ok: false, output: bad, diagnostics: [], security: true } } };
   // 安全检查只针对学习者代码；题目提供的测试驱动是可信的。
-  // 但学习者代码可以 #include 题目提供的头文件，所以把它们的文件名告诉检查器。
-  const sec = securityCheck(files, Object.keys(harnessFiles));
+  // 只有学习者能在编辑器里看到的 harness 文件才允许 #include；隐藏测试驱动不暴露文件名。
+  const sec = securityCheck(files, Object.keys(visibleHarnessFiles));
   if (!sec.ok) {
     return {
       ce: {
@@ -525,6 +572,7 @@ async function prepare(files, workDir, options, harnessFiles = {}) {
   const c = await compile({ files: { ...files, ...harnessFiles }, workDir, options });
   const compileInfo = { ok: c.ok, output: c.output, diagnostics: c.diagnostics, ms: c.ms, flags: c.flags };
   if (!c.ok) return { ce: { verdict: 'CE', compile: compileInfo } };
+  removeWorkDirInputs(workDir);
   return { exe: c.exe, compile: compileInfo };
 }
 
@@ -540,7 +588,7 @@ async function prepare(files, workDir, options, harnessFiles = {}) {
  */
 export async function judgeSubmission({
   files, tests, timeMs = LIMITS.runTimeMs, compare = 'lines', eps, checkLeaks = false, compileOptions = {},
-  harnessFiles = {},
+  harnessFiles = {}, visibleHarnessFiles = {},
 }) {
   const workDir = makeWorkDir();
   const staticIssues = validateFiles(files) ? [] : scanStatic(files);
@@ -554,11 +602,14 @@ export async function judgeSubmission({
         compile: { ok: false, security: true, diagnostics: [], output: `文件 ${clash.join('、')} 由题目提供，不能提交同名文件。` },
       };
     }
-    const prep = await prepare(files, workDir, compileOptions, harnessFiles);
+    const prep = await prepare(files, workDir, compileOptions, harnessFiles, visibleHarnessFiles);
     if (prep.ce) return { ...prep.ce, verdictText: VERDICT_TEXT.CE, cases: [], passed: 0, total: tests.length, staticIssues };
     const userFiles = [...Object.keys(files), ...Object.keys(harnessFiles)];
 
-    const cases = await mapLimit(tests, 3, async (t, k) => {
+    // 文件读写题的 data 文件必须放在运行目录里，程序才能按题目给的文件名打开。
+    // 这类用例改为顺序执行：同一时刻只有一个用例的数据文件在磁盘上，避免并行用例互相读到。
+    const concurrency = tests.some((t) => Object.keys(t.files || {}).length) ? 1 : 3;
+    const cases = await mapLimit(tests, concurrency, async (t, k) => {
       const expectFiles = t.expectFiles || [];
       const run = await runSandboxed({
         exe: prep.exe, workDir, stdinText: t.input || '', timeMs, tag: `case${k}`, userFiles,
@@ -631,11 +682,11 @@ export async function judgeSubmission({
  * "运行"按钮：编译并用给定输入运行一次，返回输出（不判对错）。
  * 知识点页面的演示代码可以指定编译选项（例如 -O2、关闭 sanitizer，用于演示 UB 在不同优化级别下的表现）。
  */
-export async function runCode({ files, stdin = '', options = {}, timeMs = LIMITS.runTimeMs, dataFiles = {}, harnessFiles = {} }) {
+export async function runCode({ files, stdin = '', options = {}, timeMs = LIMITS.runTimeMs, dataFiles = {}, harnessFiles = {}, visibleHarnessFiles = {} }) {
   const workDir = makeWorkDir();
   const staticIssues = validateFiles(files) ? [] : scanStatic(files);
   try {
-    const prep = await prepare(files, workDir, options, harnessFiles);
+    const prep = await prepare(files, workDir, options, harnessFiles, visibleHarnessFiles);
     if (prep.ce) return { ...prep.ce, verdictText: VERDICT_TEXT.CE, staticIssues };
     const run = await runSandboxed({
       exe: prep.exe, workDir, stdinText: stdin, timeMs, tag: 'run',

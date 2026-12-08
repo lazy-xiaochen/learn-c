@@ -194,7 +194,7 @@ async function verifyProblem(p, tests) {
   const problems = [];
   const J = p.judge;
   const harnessFiles = { ...p.harness.visible, ...p.harness.hidden };
-  const common = { tests, timeMs: J.timeMs, compare: J.compare, eps: J.eps, checkLeaks: J.checkLeaks, harnessFiles };
+  const common = { tests, timeMs: J.timeMs, compare: J.compare, eps: J.eps, checkLeaks: J.checkLeaks, harnessFiles, visibleHarnessFiles: p.harness.visible };
 
   // 1) 参考代码零警告（-std=c17 -Wall -Wextra，按需求 3.2）
   const warn = await warningsOf({ ...p.reference, ...harnessFiles });

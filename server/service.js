@@ -200,6 +200,7 @@ export function createService({ dataDir, contentDir } = {}) {
           timeMs: p.judge.timeMs,
           dataFiles: sample?.files || {},
           harnessFiles: { ...p.harness.visible, ...p.harness.hidden },
+          visibleHarnessFiles: p.harness.visible,
         }),
       );
       store.touch();
@@ -224,6 +225,7 @@ export function createService({ dataDir, contentDir } = {}) {
             eps: J.eps,
             checkLeaks: J.checkLeaks,
             harnessFiles: { ...p.harness.visible, ...p.harness.hidden },
+            visibleHarnessFiles: p.harness.visible,
           }),
         );
         const now = new Date();

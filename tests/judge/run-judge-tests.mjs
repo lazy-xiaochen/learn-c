@@ -394,16 +394,54 @@ int stack_pop(Stack *s, int *out) { Node *n = s->top; if (!n) return 0; *out = n
 void stack_free(Stack *s) { int v; while (stack_pop(s, &v)) {} free(s); }
 `;
   const tests = [{ input: '3 1 2 3', output: '3 2 1' }, { input: '0', output: '', hidden: true, category: '空栈' }];
-  const r = await judgeSubmission({ files: { 'solution.c': good }, harnessFiles, tests, checkLeaks: true });
+  const visibleHarnessFiles = { 'stack.h': harnessFiles['stack.h'] };
+  const r = await judgeSubmission({ files: { 'solution.c': good }, harnessFiles, visibleHarnessFiles, tests, checkLeaks: true });
   assert.equal(r.verdict, 'AC', r.compile.output + JSON.stringify(r.cases));
   // stack_free 只释放结构体、不释放剩余节点 → 这里节点都已弹出，所以改成 pop 时不 free 节点
   const leaky = good.replace('s->top = n->next; free(n);', 's->top = n->next;');
-  const r2 = await judgeSubmission({ files: { 'solution.c': leaky }, harnessFiles, tests, checkLeaks: true });
+  const r2 = await judgeSubmission({ files: { 'solution.c': leaky }, harnessFiles, visibleHarnessFiles, tests, checkLeaks: true });
   assert.equal(r2.verdict, 'LEAK');
   assert.ok(r2.cases[0].leaks.some((l) => l.file === 'solution.c' && l.line === 6), JSON.stringify(r2.cases[0].leaks));
   // 不能用同名文件替换测试驱动
-  const r3 = await judgeSubmission({ files: { 'solution.c': good, 'harness.c': 'int main(void){return 0;}' }, harnessFiles, tests });
+  const r3 = await judgeSubmission({ files: { 'solution.c': good, 'harness.c': 'int main(void){return 0;}' }, harnessFiles, visibleHarnessFiles, tests });
   assert.equal(r3.verdict, 'CE');
+});
+
+test('运行目录不暴露提交源码与 stdin 文件', async () => {
+  const src = `#include <stdio.h>
+int main(void) {
+    FILE *a = fopen("../main.c", "r");
+    FILE *b = fopen("../case0.in", "r");
+    printf("%s %s\\n", a ? "LEAK" : "ok", b ? "LEAK" : "ok");
+    if (a) fclose(a);
+    if (b) fclose(b);
+    return 0;
+}
+`;
+  const r = await judgeSubmission({ files: main(src), tests: [{ input: '1 2\n', output: 'ok ok\n' }] });
+  assert.equal(r.verdict, 'AC', JSON.stringify(r, null, 1));
+});
+
+test('隐藏测试驱动不能通过 #include、宏展开或 #embed 被读取', async () => {
+  const harnessFiles = {
+    'visible.h': '#ifndef VISIBLE_H\n#define VISIBLE_H\nint add(int a, int b);\n#endif\n',
+    'secret.c': '#include "visible.h"\nint add(int a, int b) { return a + b; }\nint main(void) { return 0; }\n',
+  };
+  const visibleHarnessFiles = { 'visible.h': harnessFiles['visible.h'] };
+  const sources = [
+    '#include "secret.c"\nint main(void) { return 0; }\n',
+    '#define H "secret.c"\n#include H\nint main(void) { return 0; }\n',
+    '#embed "secret.c"\nint main(void) { return 0; }\n',
+    '%:include "secret.c"\nint main(void) { return 0; }\n',
+    '??=include "secret.c"\nint main(void) { return 0; }\n',
+  ];
+  for (const src of sources) {
+    const r = await judgeSubmission({
+      files: { 'main.c': src }, harnessFiles, visibleHarnessFiles, tests: [{ input: '', output: '' }],
+    });
+    assert.equal(r.verdict, 'CE', src);
+    assert.equal(r.compile.security, true, r.compile.output);
+  }
 });
 
 test('判题器不能替学习者包含头文件：没有 #include <stdlib.h> 时调用 malloc/llabs 必须编译失败', async () => {
